@@ -765,7 +765,21 @@ class GamepadBridgeServer:
         loop = asyncio.get_running_loop()
         self._slot_writers[slot] = (writer, loop)
         self.print_gamepads()
-        last_ack = 0.0
+        # Application-level keepalive: a successful local write() does not prove
+        # the peer is alive, so the phone needs bytes back. It runs on its own
+        # timer, not tied to reports: a phone in the background throttles its
+        # sender, and without these bytes it assumed the server was gone and
+        # reconnected every few seconds.
+        async def _keepalive():
+            try:
+                while True:
+                    await asyncio.sleep(self.ACK_INTERVAL)
+                    writer.write(b'A')
+                    await writer.drain()
+            except (ConnectionResetError, BrokenPipeError, RuntimeError):
+                pass
+
+        ack_task = asyncio.create_task(_keepalive())
         try:
             while True:
                 data = await asyncio.wait_for(reader.readexactly(20), timeout=5)
@@ -773,16 +787,10 @@ class GamepadBridgeServer:
                     break
                 self.states[slot].apply_android_report(data)
                 loop.run_in_executor(None, self._uinput_worker, slot)
-                # Application-level keepalive: a successful local write() does
-                # not prove the peer is alive, so the phone needs bytes back.
-                now = time.monotonic()
-                if now - last_ack >= self.ACK_INTERVAL:
-                    writer.write(b'A')
-                    await writer.drain()
-                    last_ack = now
         except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionResetError, EOFError):
             pass
         finally:
+            ack_task.cancel()
             print(f'[tcp] Gamepad client disconnected: {addr_key} (slot {slot})')
             current = self._slot_writers.get(slot)
             if current is not None and current[0] is writer:
